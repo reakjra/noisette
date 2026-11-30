@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -12,6 +13,8 @@ use crate::manifest::{self, Manifest, Tag};
 use crate::prefix::Roots;
 use crate::template::{Root, STORE_USER_ID, Segment, Template};
 use crate::ui::Listed;
+
+const STEAM_CLOUD_MARKER: &str = "steam_autocloud.vdf";
 
 const CASELESS: MatchOptions = MatchOptions {
     case_sensitive: false,
@@ -242,7 +245,7 @@ impl Walker<'_> {
             for name in children(&at.path) {
                 self.collect(at.enter(&name, &name));
             }
-        } else if !self.filter.excludes(&at.rel) {
+        } else if !self.filter.excludes(&at.rel) && !is_steam_cloud_marker(&at.path) {
             let file = self
                 .found
                 .entry(at.path.clone())
@@ -262,6 +265,10 @@ impl Walker<'_> {
             }
         }
     }
+}
+
+fn is_steam_cloud_marker(path: &Path) -> bool {
+    path.file_name() == Some(OsStr::new(STEAM_CLOUD_MARKER))
 }
 
 fn children(dir: &Path) -> impl Iterator<Item = String> {
