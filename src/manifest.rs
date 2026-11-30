@@ -132,12 +132,12 @@ impl FileRule {
     }
 }
 
-pub fn load(local: Option<&Path>, refresh: bool) -> Result<Manifest> {
+pub fn load(local: Option<&Path>, cache_dir: Option<&Path>, refresh: bool) -> Result<Manifest> {
     match local {
         Some(path) => {
             parse_yaml(&fs::read(path).with_context(|| format!("reading {}", path.display()))?)
         }
-        None => Cache::open()?.load(refresh),
+        None => Cache::open(cache_dir)?.load(refresh),
     }
 }
 
@@ -156,10 +156,13 @@ struct Cache {
 }
 
 impl Cache {
-    fn open() -> Result<Self> {
-        let dir = etcetera::choose_base_strategy()?
-            .cache_dir()
-            .join("noisette");
+    fn open(dir: Option<&Path>) -> Result<Self> {
+        let dir = match dir {
+            Some(dir) => dir.to_owned(),
+            None => etcetera::choose_base_strategy()?
+                .cache_dir()
+                .join("noisette"),
+        };
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         Ok(Self { dir })
     }

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anstream::{eprintln, println};
 use anstyle::{AnsiColor, Style};
@@ -10,7 +11,7 @@ use jiff::tz::TimeZone;
 use serde::Serialize;
 use terminal_size::{Width, terminal_size};
 
-use crate::backup::Placement;
+use crate::backup::{Placement, StoredGame};
 use crate::manifest::Tag;
 use crate::prefix::PrefixError;
 use crate::scan::{GameSaves, SaveFile};
@@ -37,6 +38,24 @@ pub struct ListHeader {
 pub struct ListStyle {
     pub long: bool,
     pub tags: bool,
+}
+
+pub trait Listed: Serialize {
+    fn saves(&self) -> &GameSaves;
+
+    fn stored(&self) -> Option<&StoredGame> {
+        None
+    }
+}
+
+impl Listed for GameSaves {
+    fn saves(&self) -> &GameSaves {
+        self
+    }
+}
+
+pub trait Tally: Copy + Ord {
+    fn label(self) -> &'static str;
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -120,17 +139,26 @@ fn progress_bar(total: u64) -> ProgressBar {
     bar
 }
 
-pub fn print_placements(placed: &BTreeMap<Placement, usize>, dry_run: bool) {
+pub fn print_tally<K: Tally>(tally: &BTreeMap<K, usize>, unit: &str) {
     println!();
+    for (&key, &count) in tally {
+        print_tally_row(key.label(), count, unit);
+    }
+}
+
+pub fn print_forgotten(count: usize) {
+    println!();
+    print_tally_row("forgotten", count, "snapshot");
+}
+
+fn print_tally_row(label: &str, count: usize, unit: &str) {
+    println!("  {DIM}{label:<11}{DIM:#} {}", plural(count, unit));
+}
+
+pub fn print_placements(placed: &BTreeMap<Placement, usize>, dry_run: bool) {
+    print_tally(placed, "file");
     if dry_run {
         println!("  {HINT}dry run{HINT:#}  nothing was written");
-    }
-    for (placement, count) in placed {
-        println!(
-            "  {DIM}{:<11}{DIM:#} {}",
-            placement.as_str(),
-            plural(*count, "file")
-        );
     }
     if placed.contains_key(&Placement::Replaced) {
         println!(
@@ -139,17 +167,18 @@ pub fn print_placements(placed: &BTreeMap<Placement, usize>, dry_run: bool) {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Severity {
     Error,
     Warning,
 }
 
 impl Severity {
-    fn label(self) -> &'static str {
+    fn name(self) -> &'static str {
         match self {
-            Self::Error => "error:",
-            Self::Warning => "warning:",
+            Self::Error => "error",
+            Self::Warning => "warning",
         }
     }
 
@@ -161,37 +190,92 @@ impl Severity {
     }
 }
 
-pub fn print_report(severity: Severity, err: &anyhow::Error) {
-    let (details, hint) = match err.downcast_ref::<PrefixError>() {
-        Some(known) => (known.details(), known.hint()),
-        None => (
-            err.chain()
-                .skip(1)
-                .map(|cause| ("cause", cause.to_string()))
+#[derive(Clone, Copy, Default, ValueEnum)]
+pub enum ReportFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+static REPORT_FORMAT: OnceLock<ReportFormat> = OnceLock::new();
+
+pub fn set_report_format(format: ReportFormat) {
+    let _ = REPORT_FORMAT.set(format);
+}
+
+#[derive(Serialize)]
+struct Detail {
+    label: &'static str,
+    value: String,
+}
+
+#[derive(Serialize)]
+struct Report {
+    level: Severity,
+    error: String,
+    details: Vec<Detail>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<&'static str>,
+}
+
+impl Report {
+    fn new(level: Severity, err: &anyhow::Error) -> Self {
+        let (details, hint) = match err.downcast_ref::<PrefixError>() {
+            Some(known) => (known.details(), known.hint()),
+            None => (
+                err.chain()
+                    .skip(1)
+                    .map(|cause| ("cause", cause.to_string()))
+                    .collect(),
+                None,
+            ),
+        };
+        Self {
+            level,
+            error: err.to_string(),
+            details: details
+                .into_iter()
+                .map(|(label, value)| Detail { label, value })
                 .collect(),
-            None,
-        ),
-    };
-    let (style, label) = (severity.style(), severity.label());
-    eprintln!();
-    eprintln!("{style}{label}{style:#} {err}");
-    let rows: Vec<_> = details
-        .into_iter()
-        .map(|(label, value)| (DIM, label, value))
-        .chain(hint.map(|hint| (HINT, "hint", hint.to_owned())))
-        .collect();
-    let width = rows
-        .iter()
-        .map(|(_, label, _)| label.len())
-        .max()
-        .unwrap_or_default();
-    for (style, label, value) in rows {
-        eprintln!("  {style}{label:<width$}{style:#}  {value}");
+            hint,
+        }
+    }
+
+    fn print_text(&self) {
+        let style = self.level.style();
+        eprintln!();
+        eprintln!("{style}{}:{style:#} {}", self.level.name(), self.error);
+        let rows: Vec<_> = self
+            .details
+            .iter()
+            .map(|detail| (DIM, detail.label, detail.value.as_str()))
+            .chain(self.hint.map(|hint| (HINT, "hint", hint)))
+            .collect();
+        let width = rows
+            .iter()
+            .map(|(_, label, _)| label.len())
+            .max()
+            .unwrap_or_default();
+        for (style, label, value) in rows {
+            eprintln!("  {style}{label:<width$}{style:#}  {value}");
+        }
     }
 }
 
-pub fn print_list(header: &ListHeader, games: &[GameSaves], style: &ListStyle) {
-    let total = games.iter().map(GameSaves::total_size).sum();
+pub fn print_report(level: Severity, err: &anyhow::Error) {
+    let report = Report::new(level, err);
+    match REPORT_FORMAT.get().copied().unwrap_or_default() {
+        ReportFormat::Text => report.print_text(),
+        ReportFormat::Json => {
+            if let Ok(json) = serde_json::to_string(&report) {
+                eprintln!("{json}");
+            }
+        }
+    }
+}
+
+pub fn print_list<T: Listed>(header: &ListHeader, games: &[T], style: &ListStyle) {
+    let total = games.iter().map(|game| game.saves().total_size()).sum();
     println!();
     let note = header
         .note
@@ -207,20 +291,51 @@ pub fn print_list(header: &ListHeader, games: &[GameSaves], style: &ListStyle) {
     println!();
 
     let width = column_width(
-        games.iter().map(|game| game.name.as_str()),
+        games.iter().map(|game| game.saves().name.as_str()),
         GAME_ROW_RESERVED,
     );
     for game in games {
+        let saves = game.saves();
+        let snapshots = game
+            .stored()
+            .map(|stored| {
+                format!(
+                    "  {DIM}{}{DIM:#}",
+                    plural(stored.snapshots.len(), "snapshot")
+                )
+            })
+            .unwrap_or_default();
         println!(
-            "  {BOLD}{:<width$}{BOLD:#}  {:>9}  {:>9}  {DIM}{}{DIM:#}",
-            fit(&game.name, width, Cut::End),
-            plural(game.files.len(), "file"),
-            size(game.total_size()),
-            date(game.last_modified())
+            "  {BOLD}{:<width$}{BOLD:#}  {:>9}  {:>9}  {DIM}{}{DIM:#}{snapshots}",
+            fit(&saves.name, width, Cut::End),
+            plural(saves.files.len(), "file"),
+            size(saves.total_size()),
+            date(saves.last_modified())
         );
         if style.long {
-            print_files(game, style);
+            if let Some(stored) = game.stored() {
+                print_snapshots(stored);
+            }
+            print_files(saves, style);
         }
+    }
+}
+
+fn print_snapshots(stored: &StoredGame) {
+    for snapshot in &stored.snapshots {
+        let mark = if snapshot.id == stored.snapshot {
+            BOLD
+        } else {
+            DIM
+        };
+        println!(
+            "    {DIM}{:<15}{DIM:#} {mark}{}{mark:#}  {:>9}  {:>9}  {DIM}{}{DIM:#}",
+            "snapshot",
+            snapshot.id,
+            plural(snapshot.files, "file"),
+            size(snapshot.size),
+            local_time(snapshot.created)
+        );
     }
 }
 
@@ -282,14 +397,13 @@ fn date(unix: u64) -> String {
         .ok()
         .filter(|&secs| secs > 0)
         .and_then(|secs| Timestamp::from_second(secs).ok())
-        .map_or_else(
-            || "-".to_owned(),
-            |ts| {
-                ts.to_zoned(TimeZone::system())
-                    .strftime("%Y-%m-%d %H:%M")
-                    .to_string()
-            },
-        )
+        .map_or_else(|| "-".to_owned(), local_time)
+}
+
+fn local_time(ts: Timestamp) -> String {
+    ts.to_zoned(TimeZone::system())
+        .strftime("%Y-%m-%d %H:%M")
+        .to_string()
 }
 
 fn plural(count: usize, word: &str) -> String {

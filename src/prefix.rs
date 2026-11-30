@@ -10,6 +10,7 @@ use crate::template::Root;
 use crate::ui::tilde;
 
 const PUBLIC_USER: &str = "Public";
+const SHARED_PROFILES: [&str; 2] = [PUBLIC_USER, "Default"];
 
 #[derive(Debug, Error)]
 pub enum PrefixError {
@@ -180,6 +181,6 @@ fn wine_users(users_dir: &Path) -> Result<Vec<String>, PrefixError> {
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name != PUBLIC_USER)
+        .filter(|name| !SHARED_PROFILES.contains(&name.as_str()))
         .collect())
 }

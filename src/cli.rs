@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
@@ -5,10 +6,13 @@ use glob::Pattern;
 
 use crate::manifest::Tag;
 use crate::scan::{Filter, Sort};
-use crate::ui::{ProgressMode, tilde};
+use crate::ui::{ProgressMode, ReportFormat, tilde};
 
 const PREFIX_HELP: &str = "wine prefix holding drive_c or a proton compatdata dir";
 const NATIVE_HELP: &str = "linux native saves in your home instead of a prefix";
+const FROM_HELP: &str = "backup folder holding one game or many";
+const GAME_HELP: &str = "manifest name or a steam/gog id (repeatable)";
+const SNAPSHOT_HELP: &str = "snapshot id instead of the newest (needs exactly one --game)";
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -18,6 +22,10 @@ pub struct Cli {
 
     #[command(flatten)]
     pub manifest: ManifestArgs,
+
+    /// json prints errors and warnings as one line each on stderr
+    #[arg(long, global = true, default_value = "text")]
+    pub error_format: ReportFormat,
 }
 
 #[derive(Args)]
@@ -29,6 +37,10 @@ pub struct ManifestArgs {
     /// fetch the manifest again even if the cached copy is current
     #[arg(long, global = true)]
     pub refresh: bool,
+
+    /// folder for the cached manifest instead of ~/.cache/noisette
+    #[arg(long, global = true, env = "NOISETTE_CACHE_DIR")]
+    pub cache_dir: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -37,6 +49,9 @@ pub enum Command {
     List {
         #[command(flatten)]
         source: ListSource,
+
+        #[arg(long, requires_all = ["from", "game"], help = SNAPSHOT_HELP)]
+        snapshot: Option<String>,
 
         #[command(flatten)]
         wine: WineArgs,
@@ -57,6 +72,10 @@ pub enum Command {
         #[arg(long)]
         out: PathBuf,
 
+        /// keep only the newest N snapshots of each game
+        #[arg(long)]
+        keep: Option<NonZeroUsize>,
+
         #[command(flatten)]
         wine: WineArgs,
 
@@ -72,9 +91,11 @@ pub enum Command {
 
     /// restore saves from a backup folder into a prefix
     Import {
-        /// backup folder holding one game or many
-        #[arg(long)]
+        #[arg(long, help = FROM_HELP)]
         from: PathBuf,
+
+        #[arg(long, requires = "game", help = SNAPSHOT_HELP)]
+        snapshot: Option<String>,
 
         #[command(flatten)]
         target: TargetArgs,
@@ -98,6 +119,19 @@ pub enum Command {
 
         #[command(flatten)]
         transfer: TransferArgs,
+    },
+
+    /// delete backed up games or single snapshots
+    Forget {
+        #[arg(long, help = FROM_HELP)]
+        from: PathBuf,
+
+        #[arg(long, required = true, help = GAME_HELP)]
+        game: Vec<String>,
+
+        /// snapshot to delete instead of the whole game (needs exactly one --game)
+        #[arg(long)]
+        snapshot: Option<String>,
     },
 }
 
@@ -190,8 +224,7 @@ pub struct WineArgs {
 
 #[derive(Args)]
 pub struct SelectArgs {
-    /// manifest name or a steam/gog id (repeatable)
-    #[arg(long)]
+    #[arg(long, help = GAME_HELP)]
     pub game: Vec<String>,
 
     /// manifest tags to include

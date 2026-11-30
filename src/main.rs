@@ -12,11 +12,11 @@ use std::process::ExitCode;
 use anyhow::{Result, bail};
 use clap::Parser;
 
-use backup::ImportOptions;
+use backup::{ExportOptions, ImportOptions};
 use cli::{Cli, Command, ListTarget, ManifestArgs, OutputArgs, SelectArgs, Target, WineArgs};
 use prefix::{HostDirs, Roots};
 use scan::GameSaves;
-use ui::{ListHeader, ListStyle, Severity};
+use ui::{ListHeader, ListStyle, Listed, Severity};
 
 enum Outcome {
     Done,
@@ -24,7 +24,7 @@ enum Outcome {
 }
 
 impl Outcome {
-    fn of(games: &[GameSaves]) -> Self {
+    fn of<T>(games: &[T]) -> Self {
         if games.is_empty() {
             Self::NothingFound
         } else {
@@ -43,7 +43,9 @@ impl From<Outcome> for ExitCode {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let cli = Cli::parse();
+    ui::set_report_format(cli.error_format);
+    match run(cli) {
         Ok(outcome) => outcome.into(),
         Err(err) => {
             ui::print_report(Severity::Error, &err);
@@ -56,6 +58,7 @@ fn run(cli: Cli) -> Result<Outcome> {
     match cli.command {
         Command::List {
             source,
+            snapshot,
             wine,
             select,
             output,
@@ -69,7 +72,8 @@ fn run(cli: Cli) -> Result<Outcome> {
                 report(found, &header, &select, &output)
             }
             ListTarget::Backup(from) => {
-                let found = backup::load(from, &select.filter(&wine))?;
+                ensure_one_game("--snapshot", snapshot.is_some(), &select.game)?;
+                let found = backup::load(from, &select.filter(&wine), snapshot.as_deref())?;
                 let header = ListHeader {
                     title: ui::tilde(from),
                     note: Some("backup".to_owned()),
@@ -80,6 +84,7 @@ fn run(cli: Cli) -> Result<Outcome> {
         Command::Export {
             target,
             out,
+            keep,
             wine,
             select,
             output,
@@ -87,15 +92,24 @@ fn run(cli: Cli) -> Result<Outcome> {
         } => {
             let target = target.target();
             let (_, found) = scan_saves(&cli.manifest, &target, &wine, &select)?;
-            backup::export(&found, &out, transfer.progress)?;
+            let options = ExportOptions {
+                keep,
+                progress: transfer.progress,
+            };
+            let exported = backup::export(&found, &out, &options)?;
             let header = ListHeader {
                 title: format!("exported from {} to {}", target.label(), ui::tilde(&out)),
                 note: None,
             };
-            report(found, &header, &select, &output)
+            let outcome = report(found, &header, &select, &output)?;
+            if !output.json {
+                ui::print_tally(&exported, "game");
+            }
+            Ok(outcome)
         }
         Command::Import {
             from,
+            snapshot,
             target,
             force,
             dry_run,
@@ -104,9 +118,14 @@ fn run(cli: Cli) -> Result<Outcome> {
             output,
             transfer,
         } => {
+            ensure_one_game("--snapshot", snapshot.is_some(), &select.game)?;
             let target = target.target();
             let roots = open_roots(&target, &wine, &select)?;
-            let found = backup::load(&from, &select.filter(&wine))?;
+            let found: Vec<GameSaves> =
+                backup::load(&from, &select.filter(&wine), snapshot.as_deref())?
+                    .into_iter()
+                    .map(|stored| stored.saves)
+                    .collect();
             let options = ImportOptions {
                 force,
                 dry_run,
@@ -129,13 +148,28 @@ fn run(cli: Cli) -> Result<Outcome> {
             }
             Ok(outcome)
         }
+        Command::Forget {
+            from,
+            game,
+            snapshot,
+        } => {
+            ensure_one_game("--snapshot", snapshot.is_some(), &game)?;
+            let forgotten = backup::forget(&from, &game, snapshot.as_deref())?;
+            ui::print_forgotten(forgotten);
+            Ok(Outcome::Done)
+        }
     }
 }
 
-fn open_roots(target: &Target, wine: &WineArgs, select: &SelectArgs) -> Result<Roots> {
-    if wine.install_dir.is_some() && select.game.len() != 1 {
-        bail!("--install-dir needs exactly one --game");
+fn ensure_one_game(flag: &str, given: bool, games: &[String]) -> Result<()> {
+    if given && games.len() != 1 {
+        bail!("{flag} needs exactly one --game");
     }
+    Ok(())
+}
+
+fn open_roots(target: &Target, wine: &WineArgs, select: &SelectArgs) -> Result<Roots> {
+    ensure_one_game("--install-dir", wine.install_dir.is_some(), &select.game)?;
     let host = HostDirs::new(wine.install_dir.clone(), wine.store_root.clone());
     Ok(match target {
         Target::Prefix(prefix) => Roots::wine(prefix, wine.wine_user.as_deref(), host)?,
@@ -150,13 +184,17 @@ fn scan_saves(
     select: &SelectArgs,
 ) -> Result<(Roots, Vec<GameSaves>)> {
     let roots = open_roots(target, wine, select)?;
-    let manifest = manifest::load(source.path.as_deref(), source.refresh)?;
+    let manifest = manifest::load(
+        source.path.as_deref(),
+        source.cache_dir.as_deref(),
+        source.refresh,
+    )?;
     let found = scan::scan(&manifest, &roots, &select.filter(wine));
     Ok((roots, found))
 }
 
-fn report(
-    mut games: Vec<GameSaves>,
+fn report<T: Listed>(
+    mut games: Vec<T>,
     header: &ListHeader,
     select: &SelectArgs,
     output: &OutputArgs,

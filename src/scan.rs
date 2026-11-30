@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::manifest::{self, Manifest, Tag};
 use crate::prefix::Roots;
 use crate::template::{Root, STORE_USER_ID, Segment, Template};
+use crate::ui::Listed;
 
 const CASELESS: MatchOptions = MatchOptions {
     case_sensitive: false,
@@ -47,11 +48,11 @@ pub enum Sort {
 }
 
 impl Sort {
-    pub fn apply(self, games: &mut [GameSaves]) {
+    pub fn apply<T: Listed>(self, games: &mut [T]) {
         match self {
             Self::Name => {}
-            Self::Size => games.sort_by_key(|game| Reverse(game.total_size())),
-            Self::Recent => games.sort_by_key(|game| Reverse(game.last_modified())),
+            Self::Size => games.sort_by_key(|game| Reverse(game.saves().total_size())),
+            Self::Recent => games.sort_by_key(|game| Reverse(game.saves().last_modified())),
         }
     }
 }
